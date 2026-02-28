@@ -3,6 +3,7 @@ use edit_prediction::{
     ApiKeyState,
     mercury::{MERCURY_CREDENTIALS_URL, mercury_api_token},
     sweep_ai::{SWEEP_CREDENTIALS_URL, sweep_api_token},
+    zeta::{openai_compatible_ep_api_key_state, openai_compatible_ep_api_url},
 };
 use edit_prediction_ui::{get_available_providers, set_completion_provider};
 use gpui::{Entity, ScrollHandle, prelude::*};
@@ -499,17 +500,16 @@ fn render_open_ai_compatible_provider(
         )
         .into_any_element();
 
-    v_flex()
-        .id("open-ai-compatible")
-        .min_w_0()
-        .pt_8()
-        .gap_1p5()
-        .child(
-            SettingsSectionHeader::new("OpenAI Compatible API")
-                .icon(IconName::AiOpenAiCompat)
-                .no_padding(true),
-        )
-        .child(div().px_neg_8().child(additional_fields))
+    render_api_key_provider(
+        IconName::AiOpenAiCompat,
+        "OpenAI Compatible API",
+        "https://platform.openai.com/api-keys".into(),
+        openai_compatible_ep_api_key_state(cx),
+        |cx| openai_compatible_ep_api_url(cx),
+        Some(additional_fields),
+        window,
+        cx,
+    )
 }
 
 fn open_ai_compatible_settings() -> Box<[SettingsPageItem]> {

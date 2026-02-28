@@ -5,19 +5,72 @@ use crate::{
     EditPredictionModelInput, EditPredictionStartedDebugEvent, EditPredictionStore, ollama,
 };
 use anyhow::{Context as _, Result};
-use cloud_llm_client::predict_edits_v3::{RawCompletionRequest, RawCompletionResponse};
+use cloud_llm_client::predict_edits_v3::RawCompletionRequest;
 use cloud_llm_client::{AcceptEditPredictionBody, EditPredictionRejectReason};
 use edit_prediction_types::PredictedCursorPosition;
 use futures::AsyncReadExt as _;
-use gpui::{App, AppContext as _, Task, http_client, prelude::*};
+use gpui::{App, AppContext as _, Entity, Global, SharedString, Task, http_client, prelude::*};
 use language::language_settings::{OpenAiCompatibleEditPredictionSettings, all_language_settings};
 use language::{BufferSnapshot, ToOffset as _, ToPoint, text_diff};
+use language_model::{ApiKeyState, AuthenticateError, EnvVar, env_var};
 use release_channel::AppVersion;
 use text::{Anchor, Bias};
 
 use std::env;
 use std::ops::Range;
 use std::{path::Path, sync::Arc, time::Instant};
+
+static OPENAI_COMPATIBLE_EP_API_KEY_ENV_VAR: std::sync::LazyLock<EnvVar> =
+    env_var!("OPENAI_COMPATIBLE_EDIT_PREDICTION_API_KEY");
+
+struct GlobalOpenAiCompatibleEpApiKey(Entity<ApiKeyState>);
+
+impl Global for GlobalOpenAiCompatibleEpApiKey {}
+
+pub fn openai_compatible_ep_api_key_state(cx: &mut App) -> Entity<ApiKeyState> {
+    if let Some(global) = cx.try_global::<GlobalOpenAiCompatibleEpApiKey>() {
+        return global.0.clone();
+    }
+    let url = openai_compatible_ep_api_url(cx);
+    let entity = cx.new(|_| ApiKeyState::new(url, OPENAI_COMPATIBLE_EP_API_KEY_ENV_VAR.clone()));
+    cx.set_global(GlobalOpenAiCompatibleEpApiKey(entity.clone()));
+    entity
+}
+
+pub fn openai_compatible_ep_api_key(cx: &App) -> Option<Arc<str>> {
+    let url = openai_compatible_ep_api_url_from_settings(cx);
+    cx.try_global::<GlobalOpenAiCompatibleEpApiKey>()?
+        .0
+        .read(cx)
+        .key(&url)
+}
+
+pub fn load_openai_compatible_ep_api_key(cx: &mut App) -> Task<Result<(), AuthenticateError>> {
+    let api_url = openai_compatible_ep_api_url(cx);
+    openai_compatible_ep_api_key_state(cx).update(cx, |key_state, cx| {
+        key_state.load_if_needed(api_url, |s| s, cx)
+    })
+}
+
+pub(crate) fn ensure_openai_compatible_ep_api_key_loaded(cx: &mut App) {
+    let api_url = openai_compatible_ep_api_url(cx);
+    openai_compatible_ep_api_key_state(cx).update(cx, |key_state, cx| {
+        _ = key_state.load_if_needed(api_url, |s| s, cx);
+    });
+}
+
+pub fn openai_compatible_ep_api_url(cx: &App) -> SharedString {
+    openai_compatible_ep_api_url_from_settings(cx).into()
+}
+
+fn openai_compatible_ep_api_url_from_settings(cx: &App) -> String {
+    all_language_settings(None, cx)
+        .edit_predictions
+        .open_ai_compatible_api
+        .as_ref()
+        .map(|s| s.api_url.to_string())
+        .unwrap_or_default()
+}
 use zeta_prompt::{
     CURSOR_MARKER, EditPredictionModelKind, ZetaFormat, clean_zeta2_model_output,
     format_zeta_prompt, get_prefill, prompt_input_contains_special_tokens,
@@ -48,6 +101,33 @@ pub fn request_prediction_with_zeta(
             settings.open_ai_compatible_api.clone()
         }
         _ => None,
+    };
+
+    let api_key = if provider == settings::EditPredictionProvider::OpenAiCompatibleApi {
+        ensure_openai_compatible_ep_api_key_loaded(cx);
+        let key = openai_compatible_ep_api_key(cx);
+        match &key {
+            Some(k) => {
+                let prefix: String = k.chars().take(4).collect();
+                log::info!(
+                    "OpenAI-compatible edit prediction: API key loaded (starts with {:?}...)",
+                    prefix
+                );
+            }
+            None => {
+                let url = openai_compatible_ep_api_url_from_settings(cx);
+                let has_global = cx.try_global::<GlobalOpenAiCompatibleEpApiKey>().is_some();
+                log::warn!(
+                    "OpenAI-compatible edit prediction: no API key available \
+                     (url={:?}, global_exists={})",
+                    url,
+                    has_global,
+                );
+            }
+        }
+        key
+    } else {
+        None
     };
 
     let http_client = cx.http_client();
@@ -151,6 +231,7 @@ pub fn request_prediction_with_zeta(
                         prompt,
                         max_tokens,
                         stop_tokens,
+                        api_key.clone(),
                         &http_client,
                     )
                     .await?;
@@ -176,6 +257,7 @@ pub fn request_prediction_with_zeta(
                         prompt,
                         max_tokens,
                         vec![],
+                        api_key.clone(),
                         &http_client,
                     )
                     .await?;
@@ -430,6 +512,7 @@ pub(crate) async fn send_custom_server_request(
     prompt: String,
     max_tokens: u32,
     stop_tokens: Vec<String>,
+    api_key: Option<Arc<str>>,
     http_client: &Arc<dyn http_client::HttpClient>,
 ) -> Result<(String, String)> {
     match provider {
@@ -453,11 +536,26 @@ pub(crate) async fn send_custom_server_request(
             };
 
             let request_body = serde_json::to_string(&request)?;
-            let http_request = http_client::Request::builder()
+            let mut request_builder = http_client::Request::builder()
                 .method(http_client::Method::POST)
                 .uri(settings.api_url.as_ref())
-                .header("Content-Type", "application/json")
-                .body(http_client::AsyncBody::from(request_body))?;
+                .header("Content-Type", "application/json");
+
+            if let Some(api_key) = &api_key {
+                let prefix: String = api_key.chars().take(4).collect();
+                log::info!(
+                    "send_custom_server_request: setting Authorization header (key starts with {:?}...)",
+                    prefix
+                );
+                request_builder =
+                    request_builder.header("Authorization", format!("Bearer {}", api_key.trim()));
+            } else {
+                log::warn!(
+                    "send_custom_server_request: no API key, sending without Authorization header"
+                );
+            }
+
+            let http_request = request_builder.body(http_client::AsyncBody::from(request_body))?;
 
             let mut response = http_client.send(http_request).await?;
             let status = response.status();
@@ -471,17 +569,57 @@ pub(crate) async fn send_custom_server_request(
             let mut body = String::new();
             response.body_mut().read_to_string(&mut body).await?;
 
-            let parsed: RawCompletionResponse =
+            log::info!(
+                "send_custom_server_request: status={}, body_len={}, body={:.512}",
+                status,
+                body.len(),
+                body
+            );
+
+            let parsed: CustomServerCompletionResponse =
                 serde_json::from_str(&body).context("Failed to parse completion response")?;
             let text = parsed
                 .choices
                 .into_iter()
                 .next()
-                .map(|choice| choice.text)
+                .and_then(|choice| choice.into_text())
                 .unwrap_or_default();
-            Ok((text, parsed.id))
+
+            log::info!(
+                "send_custom_server_request: extracted text_len={}",
+                text.len()
+            );
+
+            Ok((text, parsed.id.unwrap_or_default()))
         }
     }
+}
+
+/// Lenient response struct for OpenAI-compatible `/completions` endpoints.
+/// Some proxies (e.g. LiteLLM) return `null` for fields like `object` or
+/// `model`, so we only require the fields we actually use. Also handles
+/// chat-completions style responses where text is in `message.content`.
+#[derive(Debug, serde::Deserialize)]
+struct CustomServerCompletionResponse {
+    id: Option<String>,
+    choices: Vec<CustomServerCompletionChoice>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CustomServerCompletionChoice {
+    text: Option<String>,
+    message: Option<CustomServerCompletionMessage>,
+}
+
+impl CustomServerCompletionChoice {
+    fn into_text(self) -> Option<String> {
+        self.text.or_else(|| self.message.and_then(|m| m.content))
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CustomServerCompletionMessage {
+    content: Option<String>,
 }
 
 pub(crate) fn edit_prediction_accepted(

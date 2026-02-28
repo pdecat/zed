@@ -12,6 +12,8 @@ use settings::EditPredictionPromptFormat;
 use std::{path::Path, sync::Arc, time::Instant};
 use zeta_prompt::ZetaPromptInput;
 
+use crate::zeta::{ensure_openai_compatible_ep_api_key_loaded, openai_compatible_ep_api_key};
+
 const FIM_CONTEXT_TOKENS: usize = 512;
 
 struct FimRequestOutput {
@@ -58,6 +60,26 @@ pub fn request_prediction(
         return Task::ready(Err(anyhow!("Unsupported edit prediction provider for FIM")));
     };
 
+    let api_key = if provider == settings::EditPredictionProvider::OpenAiCompatibleApi {
+        ensure_openai_compatible_ep_api_key_loaded(cx);
+        let key = openai_compatible_ep_api_key(cx);
+        match &key {
+            Some(k) => {
+                let prefix: String = k.chars().take(4).collect();
+                log::info!(
+                    "FIM OpenAI-compatible: API key loaded (starts with {:?}...)",
+                    prefix
+                );
+            }
+            None => {
+                log::warn!("FIM OpenAI-compatible: no API key available");
+            }
+        }
+        key
+    } else {
+        None
+    };
+
     let result = cx.background_spawn(async move {
         let (excerpt_range, _) = cursor_excerpt::editable_and_context_ranges_for_cursor_position(
             cursor_point,
@@ -98,6 +120,7 @@ pub fn request_prediction(
             prompt,
             max_tokens,
             stop_tokens,
+            api_key,
             &http_client,
         )
         .await?;

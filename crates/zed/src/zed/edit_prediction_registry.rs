@@ -2,7 +2,10 @@ use client::{Client, UserStore};
 use codestral::{CodestralEditPredictionDelegate, load_codestral_api_key};
 use collections::HashMap;
 use copilot::CopilotEditPredictionDelegate;
-use edit_prediction::{EditPredictionModel, ZedEditPredictionDelegate, Zeta2FeatureFlag};
+use edit_prediction::{
+    EditPredictionModel, ZedEditPredictionDelegate, Zeta2FeatureFlag,
+    zeta::load_openai_compatible_ep_api_key,
+};
 use editor::Editor;
 use feature_flags::FeatureFlagAppExt;
 use gpui::{AnyWindowHandle, App, AppContext as _, Context, Entity, WeakEntity};
@@ -16,6 +19,13 @@ use supermaven::{Supermaven, SupermavenEditPredictionDelegate};
 use ui::Window;
 
 pub fn init(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut App) {
+    if matches!(
+        all_language_settings(None, cx).edit_predictions.provider,
+        EditPredictionProvider::OpenAiCompatibleApi
+    ) {
+        load_openai_compatible_ep_api_key(cx).detach();
+    }
+
     let editors: Rc<RefCell<HashMap<WeakEntity<Editor>, AnyWindowHandle>>> = Rc::default();
     cx.observe_new({
         let editors = editors.clone();
@@ -241,6 +251,12 @@ fn assign_edit_prediction_providers(
 ) {
     if provider_config == Some(EditPredictionProviderConfig::Codestral) {
         load_codestral_api_key(cx).detach();
+    }
+    if matches!(
+        all_language_settings(None, cx).edit_predictions.provider,
+        EditPredictionProvider::OpenAiCompatibleApi
+    ) {
+        load_openai_compatible_ep_api_key(cx).detach();
     }
     for (editor, window) in editors.borrow().iter() {
         _ = window.update(cx, |_window, window, cx| {
